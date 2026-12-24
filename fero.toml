@@ -1,0 +1,12 @@
+[package]
+name = "json5"
+version = "0.1.0"
+description = "JSON5 parser, serializer, and ordered DOM with serde support"
+license = "MIT"
+repository = "https://github.com/fero-crates/json5"
+authors = ["Fero Contributors"]
+categories = ["encoding", "config", "parser-implementations"]
+keywords = ["json5", "json", "config", "serde", "parser"]
+
+[dependencies]
+serde = "0.1.5"

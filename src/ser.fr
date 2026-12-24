@@ -1,0 +1,478 @@
+//! Serialization via `serde::Serializer` and formatting.
+
+use serde::ser::{
+    Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+    SerializeTupleStruct, SerializeTupleVariant, Serializer,
+};
+
+use crate::{
+    error::Error,
+    value::{Number, Object, Value},
+};
+
+/// Serializes `value` as compact JSON5.
+///
+/// Keys which are plain names are written without quotes. Strings use double
+/// quotes.
+///
+/// # Errors
+///
+/// Fails when a map key is not a string, a number, a boolean or a unit variant,
+/// or when an integer does not fit 64 bits.
+pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
+    Ok(format(&to_value(value)?, false))
+}
+
+/// Serializes `value` as JSON5 with one member per line, two spaces of
+/// indentation and trailing commas.
+///
+/// # Errors
+///
+/// As [`to_string`].
+///
+/// # Examples
+///
+/// ```
+/// let v = json5::parse("{a:[1,2],'b c':{}}").unwrap();
+/// let text = json5::to_string_pretty(&v).unwrap();
+/// assert_eq!(text, "{\n  a: [\n    1,\n    2,\n  ],\n  \"b c\": {},\n}");
+/// ```
+pub fn to_string_pretty<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
+    Ok(format(&to_value(value)?, true))
+}
+
+/// Serializes `value` into a [`Value`].
+///
+/// # Errors
+///
+/// As [`to_string`].
+pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, Error> {
+    value.serialize(ValueSerializer)
+}
+
+pub(crate) fn format(v: &Value, pretty: bool) -> String {
+    let mut out = String::new();
+    write_value(v, if pretty { Some(0) } else { None }, &mut out);
+    out
+}
+
+/// Writes `v`; `indent` is its depth in pretty text and `None` in compact text.
+fn write_value(v: &Value, indent: Option<usize>, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(n.to_string().as_str()),
+        Value::String(s) => write_string(s.as_str(), out),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                separate(i, indent, out);
+                write_value(x, indent.map(|n| n + 1), out);
+            }
+            close(a.is_empty(), indent, out);
+            out.push(']');
+        }
+        Value::Object(o) => {
+            out.push('{');
+            for (i, (k, x)) in o.members().iter().enumerate() {
+                separate(i, indent, out);
+                if is_plain(k.as_str()) {
+                    out.push_str(k.as_str());
+                } else {
+                    write_string(k.as_str(), out);
+                }
+                out.push_str(if indent.is_some() { ": " } else { ":" });
+                write_value(x, indent.map(|n| n + 1), out);
+            }
+            close(o.is_empty(), indent, out);
+            out.push('}');
+        }
+    }
+}
+
+fn separate(i: usize, indent: Option<usize>, out: &mut String) {
+    if i > 0 {
+        out.push(',');
+    }
+    if let Some(n) = indent {
+        new_line(n + 1, out);
+    }
+}
+
+fn close(empty: bool, indent: Option<usize>, out: &mut String) {
+    if let (false, Some(n)) = (empty, indent) {
+        out.push(',');
+        new_line(n, out);
+    }
+}
+
+fn new_line(depth: usize, out: &mut String) {
+    out.push('\n');
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
+}
+
+/// Whether a key needs no quotes. Only ASCII names go without, for the sake of
+/// other readers.
+fn is_plain(key: &str) -> bool {
+    !key.is_empty()
+        && !key.starts_with(|c: char| c.is_ascii_digit())
+        && key
+            .chars()
+            .all(|c| c == '$' || c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn write_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || matches!(c, '\u{7F}' | '\u{2028}' | '\u{2029}') => {
+                out.push_str("\\u");
+                for shift in [12, 8, 4, 0] {
+                    out.push(char::from_digit((c as u32 >> shift) & 15, 16).unwrap_or('0'));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Value::Null => s.serialize_unit(),
+            Value::Bool(b) => s.serialize_bool(*b),
+            Value::Number(Number::PosInt(n)) => s.serialize_u64(*n),
+            Value::Number(Number::NegInt(n)) => s.serialize_i64(*n),
+            Value::Number(Number::Float(x)) => s.serialize_f64(*x),
+            Value::String(v) => s.serialize_str(v.as_str()),
+            Value::Array(a) => a.serialize(s),
+            Value::Object(o) => {
+                let mut map = s.serialize_map(Some(o.len()))?;
+                for (k, v) in o.members() {
+                    map.serialize_entry(k, v)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+struct ValueSerializer;
+
+fn too_large() -> Error {
+    Error::data("integer does not fit 64 bits".to_string())
+}
+
+impl Serializer for ValueSerializer {
+    type Ok = Value;
+    type Error = Error;
+    type SerializeSeq = List;
+    type SerializeTuple = List;
+    type SerializeTupleStruct = List;
+    type SerializeTupleVariant = List;
+    type SerializeMap = Fields;
+    type SerializeStruct = Fields;
+    type SerializeStructVariant = Fields;
+
+    fn serialize_bool(self, v: bool) -> Result<Value, Error> {
+        Ok(Value::Bool(v))
+    }
+    fn serialize_i8(self, v: i8) -> Result<Value, Error> {
+        Ok(Value::from(v as i64))
+    }
+    fn serialize_i16(self, v: i16) -> Result<Value, Error> {
+        Ok(Value::from(v as i64))
+    }
+    fn serialize_i32(self, v: i32) -> Result<Value, Error> {
+        Ok(Value::from(v as i64))
+    }
+    fn serialize_i64(self, v: i64) -> Result<Value, Error> {
+        Ok(Value::from(v))
+    }
+    fn serialize_i128(self, v: i128) -> Result<Value, Error> {
+        if v >= i64::MIN as i128 && v < 0 {
+            Ok(Value::from(v as i64))
+        } else if v >= 0 && v <= u64::MAX as i128 {
+            Ok(Value::from(v as u64))
+        } else {
+            Err(too_large())
+        }
+    }
+    fn serialize_u8(self, v: u8) -> Result<Value, Error> {
+        Ok(Value::from(v as u64))
+    }
+    fn serialize_u16(self, v: u16) -> Result<Value, Error> {
+        Ok(Value::from(v as u64))
+    }
+    fn serialize_u32(self, v: u32) -> Result<Value, Error> {
+        Ok(Value::from(v as u64))
+    }
+    fn serialize_u64(self, v: u64) -> Result<Value, Error> {
+        Ok(Value::from(v))
+    }
+    fn serialize_u128(self, v: u128) -> Result<Value, Error> {
+        if v > u64::MAX as u128 {
+            return Err(too_large());
+        }
+        Ok(Value::from(v as u64))
+    }
+    fn serialize_f32(self, v: f32) -> Result<Value, Error> {
+        // Through text, so that 0.1 does not become 0.10000000149011612.
+        let x = if v.is_finite() {
+            v.to_string().parse().unwrap_or(v as f64)
+        } else {
+            v as f64
+        };
+        Ok(Value::from(x))
+    }
+    fn serialize_f64(self, v: f64) -> Result<Value, Error> {
+        Ok(Value::from(v))
+    }
+    fn serialize_char(self, v: char) -> Result<Value, Error> {
+        Ok(Value::String(v.to_string()))
+    }
+    fn serialize_str(self, v: &str) -> Result<Value, Error> {
+        Ok(Value::from(v))
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<Value, Error> {
+        Ok(Value::Array(
+            v.iter().map(|b| Value::from(*b as u64)).collect(),
+        ))
+    }
+    fn serialize_none(self) -> Result<Value, Error> {
+        Ok(Value::Null)
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Value, Error> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<Value, Error> {
+        Ok(Value::Null)
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<Value, Error> {
+        Ok(Value::Null)
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+    ) -> Result<Value, Error> {
+        Ok(Value::from(variant))
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<Value, Error> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<Value, Error> {
+        let v = to_value(value)?;
+        Ok(wrap(Some(variant), v))
+    }
+    fn serialize_seq(self, len: Option<usize>) -> Result<List, Error> {
+        Ok(List::new(None, len.unwrap_or(0)))
+    }
+    fn serialize_tuple(self, len: usize) -> Result<List, Error> {
+        Ok(List::new(None, len))
+    }
+    fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<List, Error> {
+        Ok(List::new(None, len))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<List, Error> {
+        Ok(List::new(Some(variant), len))
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<Fields, Error> {
+        Ok(Fields::new(None))
+    }
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Fields, Error> {
+        Ok(Fields::new(None))
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Fields, Error> {
+        Ok(Fields::new(Some(variant)))
+    }
+}
+
+/// Puts the payload of an enum variant into an object.
+fn wrap(variant: Option<&'static str>, v: Value) -> Value {
+    match variant {
+        Some(name) => Value::Object(Object::from_members(vec![(name.to_string(), v)])),
+        None => v,
+    }
+}
+
+/// Collects the elements of sequences and tuples.
+struct List {
+    variant: Option<&'static str>,
+    items: Vec<Value>,
+}
+
+impl List {
+    fn new(variant: Option<&'static str>, len: usize) -> List {
+        List {
+            variant,
+            // The length is a hint which may come from outside.
+            items: Vec::with_capacity(len.min(1024)),
+        }
+    }
+
+    fn add<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        self.items.push(to_value(value)?);
+        Ok(())
+    }
+
+    fn done(self) -> Result<Value, Error> {
+        Ok(wrap(self.variant, Value::Array(self.items)))
+    }
+}
+
+macro_rules! list {
+    ($($trait:ident $method:ident;)*) => {
+        $(impl $trait for List {
+            type Ok = Value;
+            type Error = Error;
+            fn $method<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+                self.add(value)
+            }
+            fn end(self) -> Result<Value, Error> {
+                self.done()
+            }
+        })*
+    };
+}
+
+list! {
+    SerializeSeq serialize_element;
+    SerializeTuple serialize_element;
+    SerializeTupleStruct serialize_field;
+    SerializeTupleVariant serialize_field;
+}
+
+/// Collects the members of maps and structs.
+struct Fields {
+    variant: Option<&'static str>,
+    members: Vec<(String, Value)>,
+    key: Option<String>,
+}
+
+impl Fields {
+    fn new(variant: Option<&'static str>) -> Fields {
+        Fields {
+            variant,
+            members: Vec::new(),
+            key: None,
+        }
+    }
+
+    fn add<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), Error> {
+        self.members.push((key.to_string(), to_value(value)?));
+        Ok(())
+    }
+
+    fn done(self) -> Result<Value, Error> {
+        Ok(wrap(
+            self.variant,
+            Value::Object(Object::from_members(self.members)),
+        ))
+    }
+}
+
+impl SerializeMap for Fields {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Error> {
+        self.key = Some(match to_value(key)? {
+            Value::String(s) => s,
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            other => {
+                return Err(Error::data(
+                    format!(
+                    "map key must be a string, got {}",
+                    other.type_str()
+                ),
+                ));
+            }
+        });
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        match self.key.take() {
+            Some(key) => {
+                self.members.push((key, to_value(value)?));
+                Ok(())
+            }
+            None => Err(Error::data("value written before its key".to_string())),
+        }
+    }
+
+    fn end(self) -> Result<Value, Error> {
+        self.done()
+    }
+}
+
+macro_rules! fields {
+    ($($trait:ident)*) => {
+        $(impl $trait for Fields {
+            type Ok = Value;
+            type Error = Error;
+            fn serialize_field<T: Serialize + ?Sized>(
+                &mut self,
+                key: &'static str,
+                value: &T,
+            ) -> Result<(), Error> {
+                self.add(key, value)
+            }
+            fn end(self) -> Result<Value, Error> {
+                self.done()
+            }
+        })*
+    };
+}
+
+fields! { SerializeStruct SerializeStructVariant }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_ascii_names_go_without_quotes() {
+        for key in ["a", "$x", "_1", "null"] {
+            assert!(is_plain(key));
+        }
+        for key in ["", "1a", "a-b", "é", "a b"] {
+            assert!(!is_plain(key));
+        }
+    }
+}

@@ -1,0 +1,48 @@
+#![deny(missing_docs)]
+
+//! JSON5 parser, serializer, ordered DOM ([`Value`] / [`Object`]), and `serde`
+//! integration.
+//!
+//! [JSON5](https://json5.org) extends JSON with comments, trailing commas,
+//! unquoted keys, single-quoted and multi-line strings, hexadecimal numbers,
+//! `Infinity` and `NaN`. Every JSON document is also a JSON5 document.
+//!
+//! # Quick Start
+//!
+//! ```
+//! use json5;
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Serialize, Deserialize, Debug, PartialEq)]
+//! struct Config {
+//!     name: String,
+//!     port: u16,
+//!     ratio: f64,
+//! }
+//!
+//! let text = "{
+//!     // Comments and trailing commas are fine.
+//!     name: 'demo',
+//!     port: 0x1F90,
+//!     ratio: .5,
+//! }";
+//! let cfg: Config = json5::from_str(text).unwrap();
+//! assert_eq!(cfg, Config { name: "demo".to_string(), port: 8080, ratio: 0.5 });
+//! assert_eq!(json5::to_string(&cfg).unwrap(), "{name:\"demo\",port:8080,ratio:0.5}");
+//! ```
+//!
+//! [`parse`] reads a document of unknown shape into a [`Value`], whose objects
+//! keep the order of their members, and [`parse_prefix`] reads a literal that is
+//! embedded in other text.
+
+mod de;
+mod error;
+mod parser;
+mod ser;
+mod value;
+
+pub use de::{from_str, from_value};
+pub use error::Error;
+pub use parser::{parse, parse_prefix};
+pub use ser::{to_string, to_string_pretty, to_value};
+pub use value::{Number, Object, Value};

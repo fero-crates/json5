@@ -1,0 +1,26 @@
+use std::bench::{Bencher, black_box};
+
+use json5::{parse, to_string};
+
+fn document() -> String {
+    let mut out = "[\n".to_string();
+    for i in 0..500 {
+        out += format!(
+            "  // row {i}\n  {{ id: 'item{i}', size: [{i}, 0x{i:x}, .5], \"tags\": [\"a\", \"b\\n\",], ok: true }},\n"
+        ).as_str();
+    }
+    out.push(']');
+    out
+}
+
+#[bench]
+fn parse_rows(b: &mut Bencher) {
+    let text = document();
+    b.iter(|| parse(black_box(text.as_str())).unwrap());
+}
+
+#[bench]
+fn write_rows(b: &mut Bencher) {
+    let v = parse(document().as_str()).unwrap();
+    b.iter(|| to_string(black_box(&v)).unwrap());
+}

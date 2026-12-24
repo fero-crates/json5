@@ -1,0 +1,80 @@
+//! The error type of the crate.
+
+use std::fmt;
+
+/// An error reading or writing JSON5.
+///
+/// Syntax errors know their [`line`](Error::line) and
+/// [`column`](Error::column); errors about values that do not fit the requested
+/// type do not.
+///
+/// # Examples
+///
+/// ```
+/// let e = json5::parse("{\n  a: 1\n  b: 2 }").unwrap_err();
+/// assert_eq!(e.to_string(), "json5: expected ',' or '}' at line 3 column 3");
+/// assert_eq!((e.line(), e.column()), (3, 3));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    message: String,
+    line: usize,
+    column: usize,
+}
+
+impl Error {
+    pub(crate) fn data(message: String) -> Error {
+        Error {
+            message,
+            line: 0,
+            column: 0,
+        }
+    }
+
+    pub(crate) fn syntax(message: &str, line: usize, column: usize) -> Error {
+        Error {
+            message: message.to_string(),
+            line,
+            column,
+        }
+    }
+
+    /// The line of a syntax error, counted from 1; 0 for other errors.
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    /// The column of a syntax error in characters, counted from 1; 0 for other
+    /// errors.
+    pub fn column(&self) -> usize {
+        self.column
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.line == 0 {
+            write!(f, "json5: {}", self.message)
+        } else {
+            write!(
+                f,
+                "json5: {} at line {} column {}",
+                self.message, self.line, self.column
+            )
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl serde::de::Error for Error {
+    fn custom<T: fmt::Display>(msg: T) -> Error {
+        Error::data(format!("{msg}"))
+    }
+}
+
+impl serde::ser::Error for Error {
+    fn custom<T: fmt::Display>(msg: T) -> Error {
+        Error::data(format!("{msg}"))
+    }
+}

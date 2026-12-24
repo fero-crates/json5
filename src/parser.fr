@@ -1,0 +1,498 @@
+//! Text to [`Value`].
+
+use std::collections::HashMap;
+
+use crate::{
+    error::Error,
+    value::{Number, Object, Value},
+};
+
+/// Arrays and objects may be nested this deep.
+const MAX_DEPTH: usize = 128;
+/// Objects with more members than this get an index to find repeated keys.
+const INDEX_FROM: usize = 16;
+
+/// Parses a JSON5 document.
+///
+/// When a key is repeated the last value wins.
+///
+/// # Errors
+///
+/// Fails when `text` is not valid JSON5, when anything but blanks and comments
+/// follows the value, or when arrays and objects are nested more than 128 deep.
+///
+/// # Examples
+///
+/// ```
+/// let v = json5::parse("{ list: [1, 2.5, +0xA, 'x',], }").unwrap();
+/// assert_eq!(v.to_string(), "{list:[1,2.5,10,\"x\"]}");
+/// ```
+pub fn parse(text: &str) -> Result<Value, Error> {
+    let mut p = Parser { text, at: 0 };
+    let v = p.value(0)?;
+    p.blank()?;
+    if p.at < text.len() {
+        return Err(p.error("unexpected text after the value"));
+    }
+    Ok(v)
+}
+
+/// Parses the value at the start of `text` and returns it with the text behind
+/// it.
+///
+/// This reads literals which are embedded in something else, such as the tables
+/// of a JavaScript source file.
+///
+/// # Errors
+///
+/// As [`parse`], except that any text may follow the value.
+///
+/// # Examples
+///
+/// ```
+/// let source = "const SIZES = [1, 2, 3]; run();";
+/// let literal = &source[source.find('[').unwrap()..];
+/// let (sizes, rest) = json5::parse_prefix(literal).unwrap();
+/// assert_eq!(sizes.as_array().unwrap().len(), 3);
+/// assert_eq!(rest, "; run();");
+/// ```
+pub fn parse_prefix(text: &str) -> Result<(Value, &str), Error> {
+    let mut p = Parser { text, at: 0 };
+    let v = p.value(0)?;
+    Ok((v, &text[p.at..]))
+}
+
+struct Parser<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+fn is_line_end(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn is_blank(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{A0}' | '\u{FEFF}' | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+fn is_name_start(c: char) -> bool {
+    c == '$' || c == '_' || c.is_alphabetic()
+}
+
+fn is_name_char(c: char) -> bool {
+    c == '$' || c == '_' || c == '\u{200C}' || c == '\u{200D}' || c.is_alphanumeric()
+}
+
+impl<'a> Parser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.text[self.at..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.at += c.len_utf8();
+        Some(c)
+    }
+
+    fn error(&self, message: &str) -> Error {
+        self.error_at(self.at, message)
+    }
+
+    fn error_at(&self, at: usize, message: &str) -> Error {
+        let before = &self.text[..at];
+        let (mut line, mut start) = (1, 0);
+        let mut last = ' ';
+        for (i, c) in before.char_indices() {
+            if is_line_end(c) {
+                // CR LF is one line end.
+                if !(c == '\n' && last == '\r') {
+                    line += 1;
+                }
+                start = i + c.len_utf8();
+            }
+            last = c;
+        }
+        Error::syntax(message, line, before[start..].chars().count() + 1)
+    }
+
+    /// Skips blanks and comments.
+    fn blank(&mut self) -> Result<(), Error> {
+        loop {
+            match self.peek() {
+                Some(c) if is_blank(c) => self.at += c.len_utf8(),
+                Some('/') if self.rest().starts_with("//") => {
+                    let rest = self.rest();
+                    self.at += rest.find(is_line_end).unwrap_or_else(|| rest.len());
+                }
+                Some('/') if self.rest().starts_with("/*") => match self.rest()[2..].find("*/") {
+                    Some(n) => self.at += n + 4,
+                    None => return Err(self.error("comment is not closed")),
+                },
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Value, Error> {
+        self.blank()?;
+        match self.peek() {
+            None => Err(self.error("expected a value")),
+            Some('{') | Some('[') if depth >= MAX_DEPTH => Err(self.error("nested too deeply")),
+            Some('{') => self.object(depth),
+            Some('[') => self.array(depth),
+            Some('"') | Some('\'') => Ok(Value::String(self.string()?)),
+            Some(c) if c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'I' | 'N') => {
+                Ok(Value::Number(self.number()?))
+            }
+            Some(_) => {
+                for (word, v) in [
+                    ("null", Value::Null),
+                    ("true", Value::Bool(true)),
+                    ("false", Value::Bool(false)),
+                ] {
+                    if self.word(word) {
+                        return Ok(v);
+                    }
+                }
+                Err(self.error("expected a value"))
+            }
+        }
+    }
+
+    /// Skips `word` if it is here as a whole word.
+    fn word(&mut self, word: &str) -> bool {
+        let found = self
+            .rest()
+            .strip_prefix(word)
+            .is_some_and(|rest| !rest.starts_with(is_name_char));
+        if found {
+            self.at += word.len();
+        }
+        found
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Value, Error> {
+        self.at += 1;
+        let mut out = Vec::new();
+        loop {
+            self.blank()?;
+            if self.peek() == Some(']') {
+                break;
+            }
+            out.push(self.value(depth + 1)?);
+            self.blank()?;
+            match self.peek() {
+                Some(',') => self.at += 1,
+                Some(']') => break,
+                _ => return Err(self.error("expected ',' or ']'")),
+            }
+        }
+        self.at += 1;
+        Ok(Value::Array(out))
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Value, Error> {
+        self.at += 1;
+        let mut out: Vec<(String, Value)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        loop {
+            self.blank()?;
+            let key = match self.peek() {
+                Some('}') => break,
+                Some('"') | Some('\'') => self.string()?,
+                _ => self.name()?,
+            };
+            self.blank()?;
+            if self.peek() != Some(':') {
+                return Err(self.error("expected ':'"));
+            }
+            self.at += 1;
+            let v = self.value(depth + 1)?;
+            if out.len() == INDEX_FROM && index.is_empty() {
+                for (i, (k, _)) in out.iter().enumerate() {
+                    index.insert(k.clone(), i);
+                }
+            }
+            let old = if index.is_empty() {
+                out.iter().position(|(k, _)| *k == key)
+            } else {
+                index.get(&key).copied()
+            };
+            match old {
+                Some(i) => out[i].1 = v,
+                None => {
+                    if !index.is_empty() {
+                        index.insert(key.clone(), out.len());
+                    }
+                    out.push((key, v));
+                }
+            }
+            self.blank()?;
+            match self.peek() {
+                Some(',') => self.at += 1,
+                Some('}') => break,
+                _ => return Err(self.error("expected ',' or '}'")),
+            }
+        }
+        self.at += 1;
+        Ok(Value::Object(Object::from_members(out)))
+    }
+
+    /// An unquoted key.
+    fn name(&mut self) -> Result<String, Error> {
+        let mut out = String::new();
+        loop {
+            let at = self.at;
+            let c = match self.peek() {
+                Some('\\') => {
+                    self.at += 1;
+                    if self.next() != Some('u') {
+                        return Err(self.error_at(at, "expected a \\u escape"));
+                    }
+                    self.unicode(at)?
+                }
+                Some(c) if is_name_char(c) => {
+                    self.at += c.len_utf8();
+                    c
+                }
+                _ => break,
+            };
+            let fits = if out.is_empty() {
+                is_name_start(c)
+            } else {
+                is_name_char(c)
+            };
+            if !fits {
+                return Err(self.error_at(at, "character not allowed in an unquoted key"));
+            }
+            out.push(c);
+        }
+        if out.is_empty() {
+            return Err(self.error("expected a key or '}'"));
+        }
+        Ok(out)
+    }
+
+    fn string(&mut self) -> Result<String, Error> {
+        let start = self.at;
+        let quote = self.next();
+        let mut out = String::new();
+        loop {
+            // Copy the plain part in one go.
+            let rest = self.rest();
+            let plain = rest
+                .bytes()
+                .position(|b| matches!(b, b'"' | b'\'' | b'\\' | b'\n' | b'\r'))
+                .unwrap_or_else(|| rest.len());
+            out.push_str(&rest[..plain]);
+            self.at += plain;
+            let at = self.at;
+            let Some(c) = self.next() else {
+                return Err(self.error_at(start, "string is not closed"));
+            };
+            if Some(c) == quote {
+                return Ok(out);
+            }
+            if c == '\n' || c == '\r' {
+                return Err(self.error_at(start, "string is not closed"));
+            }
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match self.next() {
+                None => return Err(self.error_at(start, "string is not closed")),
+                Some('b') => out.push('\u{08}'),
+                Some('f') => out.push('\u{0C}'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('v') => out.push('\u{0B}'),
+                Some('x') => {
+                    let code = self.hex(2, at)?;
+                    out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                }
+                Some('u') => {
+                    let c = self.unicode(at)?;
+                    out.push(c);
+                }
+                Some('0') if !self.rest().starts_with(|c: char| c.is_ascii_digit()) => {
+                    out.push('\0')
+                }
+                Some(c) if c.is_ascii_digit() => {
+                    return Err(self.error_at(at, "octal escapes are not allowed"));
+                }
+                // A backslash at the end of a line continues the string.
+                Some('\r') => {
+                    if self.peek() == Some('\n') {
+                        self.at += 1;
+                    }
+                }
+                Some(c) if is_line_end(c) => {}
+                Some(c) => out.push(c),
+            }
+        }
+    }
+
+    fn hex(&mut self, digits: usize, at: usize) -> Result<u32, Error> {
+        let mut code = 0;
+        for _ in 0..digits {
+            match self.next().and_then(|c| c.to_digit(16)) {
+                Some(d) => code = code * 16 + d,
+                None => return Err(self.error_at(at, "expected hexadecimal digits")),
+            }
+        }
+        Ok(code)
+    }
+
+    /// The character of a `\u` escape, which may be a pair of surrogates.
+    fn unicode(&mut self, at: usize) -> Result<char, Error> {
+        let mut code = self.hex(4, at)?;
+        if (0xD800..0xDC00).contains(&code) && self.rest().starts_with("\\u") {
+            self.at += 2;
+            let low = self.hex(4, at)?;
+            if !(0xDC00..0xE000).contains(&low) {
+                return Err(self.error_at(at, "unpaired surrogate"));
+            }
+            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+        }
+        char::from_u32(code).ok_or_else(|| self.error_at(at, "unpaired surrogate"))
+    }
+
+    fn digits(&mut self) -> usize {
+        let rest = self.rest();
+        let n = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or_else(|| rest.len());
+        self.at += n;
+        n
+    }
+
+    fn number(&mut self) -> Result<Number, Error> {
+        let start = self.at;
+        let negative = self.peek() == Some('-');
+        if negative || self.peek() == Some('+') {
+            self.at += 1;
+        }
+        let sign = if negative { -1.0 } else { 1.0 };
+        if self.word("Infinity") {
+            return Ok(Number::Float(sign * f64::INFINITY));
+        }
+        if self.word("NaN") {
+            return Ok(Number::Float(f64::NAN));
+        }
+        let from = self.at;
+        let n = if self.rest().starts_with("0x") || self.rest().starts_with("0X") {
+            self.at += 2;
+            let mut exact = Some(0u64);
+            let mut float = 0.0;
+            let mut count = 0;
+            while let Some(d) = self.peek().and_then(|c| c.to_digit(16)) {
+                self.at += 1;
+                count += 1;
+                exact = exact
+                    .and_then(|n| n.checked_mul(16))
+                    .and_then(|n| n.checked_add(d as u64));
+                float = float * 16.0 + d as f64;
+            }
+            if count == 0 {
+                return Err(self.error("expected hexadecimal digits"));
+            }
+            integer(negative, exact, float)
+        } else {
+            let zero = self.peek() == Some('0');
+            let whole = self.digits();
+            if zero && whole > 1 {
+                return Err(self.error_at(start, "leading zeros are not allowed"));
+            }
+            let mut float = false;
+            let mut fraction = 0;
+            if self.peek() == Some('.') {
+                self.at += 1;
+                float = true;
+                fraction = self.digits();
+            }
+            if whole + fraction == 0 {
+                return Err(self.error_at(start, "expected a number"));
+            }
+            if matches!(self.peek(), Some('e') | Some('E')) {
+                self.at += 1;
+                float = true;
+                if matches!(self.peek(), Some('+') | Some('-')) {
+                    self.at += 1;
+                }
+                if self.digits() == 0 {
+                    return Err(self.error("expected the digits of the exponent"));
+                }
+            }
+            let text = &self.text[from..self.at];
+            // Spelled out, as `5.` and `.5` are not numbers to every parser.
+            let full = if text.starts_with('.') {
+                format!("0{text}")
+            } else {
+                text.replace(".e", ".0e").replace(".E", ".0E")
+            };
+            let full = if full.ends_with('.') {
+                format!("{full}0")
+            } else {
+                full
+            };
+            let x: f64 = match full.parse() {
+                Ok(x) => x,
+                Err(_) => return Err(self.error_at(start, "expected a number")),
+            };
+            if float {
+                Number::Float(sign * x)
+            } else {
+                integer(negative, text.parse().ok(), x)
+            }
+        };
+        if self.rest().starts_with(is_name_char) {
+            return Err(self.error("unexpected character after a number"));
+        }
+        Ok(n)
+    }
+}
+
+/// An integer, or the nearest float when it is too large or negative zero.
+fn integer(negative: bool, exact: Option<u64>, float: f64) -> Number {
+    match exact {
+        Some(n) if !negative => Number::PosInt(n),
+        Some(n) if n > 0 && n <= i64::MAX as u64 => Number::NegInt(-(n as i64)),
+        Some(n) if n == i64::MAX as u64 + 1 => Number::NegInt(i64::MIN),
+        _ => Number::Float(if negative { -float } else { float }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integers_stay_exact_when_they_fit() {
+        assert_eq!(integer(false, Some(7), 7.0), Number::PosInt(7));
+        assert_eq!(integer(true, Some(1 << 63), 0.0), Number::NegInt(i64::MIN));
+        assert_eq!(integer(true, Some(u64::MAX), 1e19), Number::Float(-1e19));
+        assert_eq!(integer(false, None, 1e30), Number::Float(1e30));
+    }
+
+    #[test]
+    fn words_end_at_a_boundary() {
+        let mut p = Parser {
+            text: "nullable",
+            at: 0,
+        };
+        assert!(!p.word("null"));
+        assert_eq!(p.at, 0);
+        assert!(p.word("nullable"));
+    }
+}
