@@ -164,6 +164,14 @@ impl fmt::Display for Value {
     }
 }
 
+impl std::str::FromStr for Value {
+    type Err = crate::error::Error;
+
+    fn from_str(s: &str) -> Result<Value, Self::Err> {
+        crate::parser::parse(s)
+    }
+}
+
 /// The members of an object in source order.
 ///
 /// Lookup is a linear search, which suits the small objects of configuration
@@ -225,5 +233,81 @@ impl Object {
     /// The members in order.
     pub fn members(&self) -> &[(String, Value)] {
         &self.members
+    }
+
+    /// An iterator over the `(key, value)` members in source order.
+    pub fn iter<'a>(&'a self) -> std::slice::Iter<'a, (String, Value)> {
+        self.members.iter()
+    }
+
+    /// A mutable iterator over the `(key, value)` members in source order.
+    pub fn iter_mut<'a>(&'a mut self) -> std::slice::IterMut<'a, (String, Value)> {
+        self.members.iter_mut()
+    }
+}
+
+impl IntoIterator for Object {
+    type Item = (String, Value);
+    type IntoIter = std::vec::IntoIter<(String, Value)>;
+
+    fn into_iter(self) -> std::vec::IntoIter<(String, Value)> {
+        self.members.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Object {
+    type Item = &'a (String, Value);
+    type IntoIter = std::slice::Iter<'a, (String, Value)>;
+
+    fn into_iter(self) -> std::slice::Iter<'a, (String, Value)> {
+        self.members.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Object {
+    type Item = &'a mut (String, Value);
+    type IntoIter = std::slice::IterMut<'a, (String, Value)>;
+
+    fn into_iter(self) -> std::slice::IterMut<'a, (String, Value)> {
+        self.members.iter_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_from_str() {
+        let v: Value = "{ a: 1, b: 'ok', }".parse().unwrap();
+        assert_eq!(v.get("a").and_then(|x| x.as_i64()), Some(1));
+        assert_eq!(v.get("b").and_then(|x| x.as_str()), Some("ok"));
+        assert!("{ bad".parse::<Value>().is_err());
+    }
+
+    #[test]
+    fn object_iterators() {
+        let mut obj = Object::new();
+        obj.insert("first".to_string(), Value::from(1i64));
+        obj.insert("second".to_string(), Value::from(2i64));
+
+        let keys: Vec<&str> = obj.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["first", "second"]);
+
+        let mut sum = 0i64;
+        for (_, v) in &obj {
+            sum += v.as_i64().unwrap();
+        }
+        assert_eq!(sum, 3);
+
+        for (_, v) in obj.iter_mut() {
+            if let Some(n) = v.as_i64() {
+                *v = Value::from(n * 10);
+            }
+        }
+        let pairs: Vec<(String, Value)> = obj.into_iter().collect();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].1.as_i64(), Some(10));
+        assert_eq!(pairs[1].1.as_i64(), Some(20));
     }
 }

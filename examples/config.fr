@@ -1,0 +1,41 @@
+//! Parsing and pretty-printing a JSON5 configuration file with `serde`.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct ServerConfig {
+    host: String,
+    port: u16,
+    max_connections: u32,
+    timeout_secs: f64,
+    banner: String,
+    features: Vec<String>,
+}
+
+fn main() {
+    let input = "{
+        // Unquoted keys, single-quoted strings, and trailing commas
+        host: '127.0.0.1',
+        /* Hexadecimal integers and leading-dot floats */
+        port: 0x1F90,
+        max_connections: 1024,
+        timeout_secs: .5,
+        // Multi-line strings via line continuation
+        banner: 'Welcome to \\
+Fero JSON5!',
+        features: [
+            'comments',
+            'trailing-commas',
+        ],
+    }";
+
+    let config: ServerConfig = json5::from_str(input).unwrap();
+    assert_eq!(config.port, 8080);
+    assert_eq!(config.banner, "Welcome to Fero JSON5!");
+
+    let pretty = json5::to_string_pretty(&config).unwrap();
+    println!("{}", pretty);
+
+    let reparsed: ServerConfig = json5::from_str(pretty.as_str()).unwrap();
+    assert_eq!(reparsed, config);
+}

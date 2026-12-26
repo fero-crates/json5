@@ -1,6 +1,6 @@
 //! Text to [`Value`].
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use crate::{
     error::Error,
@@ -11,6 +11,72 @@ use crate::{
 const MAX_DEPTH: usize = 128;
 /// Objects with more members than this get an index to find repeated keys.
 const INDEX_FROM: usize = 16;
+
+/// Intermediate parsed value that borrows unescaped strings and unquoted keys
+/// directly from the input text for zero-copy deserialization.
+pub(crate) enum RawValue<'a> {
+    Null,
+    Bool(bool),
+    Number(Number),
+    String(Cow<'a, str>),
+    Array(Vec<RawValue<'a>>),
+    Object(Vec<(Cow<'a, str>, RawValue<'a>)>),
+}
+
+impl<'a> RawValue<'a> {
+    pub(crate) fn type_str(&self) -> &'static str {
+        match self {
+            RawValue::Null => "null",
+            RawValue::Bool(_) => "a boolean",
+            RawValue::Number(_) => "a number",
+            RawValue::String(_) => "a string",
+            RawValue::Array(_) => "an array",
+            RawValue::Object(_) => "an object",
+        }
+    }
+
+    pub(crate) fn into_value(self) -> Value {
+        match self {
+            RawValue::Null => Value::Null,
+            RawValue::Bool(b) => Value::Bool(b),
+            RawValue::Number(n) => Value::Number(n),
+            RawValue::String(s) => Value::String(s.into_owned()),
+            RawValue::Array(a) => Value::Array(a.into_iter().map(|v| v.into_value()).collect()),
+            RawValue::Object(o) => Value::Object(Object::from_members(
+                o.into_iter()
+                    .map(|(k, v)| (k.into_owned(), v.into_value()))
+                    .collect(),
+            )),
+        }
+    }
+
+    pub(crate) fn from_value(v: Value) -> RawValue<'static> {
+        match v {
+            Value::Null => RawValue::Null,
+            Value::Bool(b) => RawValue::Bool(b),
+            Value::Number(n) => RawValue::Number(n),
+            Value::String(s) => RawValue::String(Cow::Owned(s)),
+            Value::Array(a) => RawValue::Array(a.into_iter().map(RawValue::from_value).collect()),
+            Value::Object(o) => RawValue::Object(
+                o.into_members()
+                    .into_iter()
+                    .map(|(k, v)| (Cow::Owned(k), RawValue::from_value(v)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// Parses a JSON5 document, borrowing plain strings and keys from `text`.
+pub(crate) fn parse_raw<'a>(text: &'a str) -> Result<RawValue<'a>, Error> {
+    let mut p = Parser { text, at: 0 };
+    let v = p.raw_value(0)?;
+    p.blank()?;
+    if p.at < text.len() {
+        return Err(p.error("unexpected text after the value"));
+    }
+    Ok(v)
+}
 
 /// Parses a JSON5 document.
 ///
@@ -28,13 +94,7 @@ const INDEX_FROM: usize = 16;
 /// assert_eq!(v.to_string(), "{list:[1,2.5,10,\"x\"]}");
 /// ```
 pub fn parse(text: &str) -> Result<Value, Error> {
-    let mut p = Parser { text, at: 0 };
-    let v = p.value(0)?;
-    p.blank()?;
-    if p.at < text.len() {
-        return Err(p.error("unexpected text after the value"));
-    }
-    Ok(v)
+    Ok(parse_raw(text)?.into_value())
 }
 
 /// Parses the value at the start of `text` and returns it with the text behind
@@ -58,7 +118,7 @@ pub fn parse(text: &str) -> Result<Value, Error> {
 /// ```
 pub fn parse_prefix(text: &str) -> Result<(Value, &str), Error> {
     let mut p = Parser { text, at: 0 };
-    let v = p.value(0)?;
+    let v = p.raw_value(0)?.into_value();
     Ok((v, &text[p.at..]))
 }
 
@@ -142,26 +202,26 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn value(&mut self, depth: usize) -> Result<Value, Error> {
+    fn raw_value(&mut self, depth: usize) -> Result<RawValue<'a>, Error> {
         self.blank()?;
         match self.peek() {
             None => Err(self.error("expected a value")),
             Some('{') | Some('[') if depth >= MAX_DEPTH => Err(self.error("nested too deeply")),
-            Some('{') => self.object(depth),
-            Some('[') => self.array(depth),
-            Some('"') | Some('\'') => Ok(Value::String(self.string()?)),
+            Some('{') => self.raw_object(depth),
+            Some('[') => self.raw_array(depth),
+            Some('"') | Some('\'') => Ok(RawValue::String(self.string_cow()?)),
             Some(c) if c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'I' | 'N') => {
-                Ok(Value::Number(self.number()?))
+                Ok(RawValue::Number(self.number()?))
             }
             Some(_) => {
-                for (word, v) in [
-                    ("null", Value::Null),
-                    ("true", Value::Bool(true)),
-                    ("false", Value::Bool(false)),
-                ] {
-                    if self.word(word) {
-                        return Ok(v);
-                    }
+                if self.word("null") {
+                    return Ok(RawValue::Null);
+                }
+                if self.word("true") {
+                    return Ok(RawValue::Bool(true));
+                }
+                if self.word("false") {
+                    return Ok(RawValue::Bool(false));
                 }
                 Err(self.error("expected a value"))
             }
@@ -180,7 +240,7 @@ impl<'a> Parser<'a> {
         found
     }
 
-    fn array(&mut self, depth: usize) -> Result<Value, Error> {
+    fn raw_array(&mut self, depth: usize) -> Result<RawValue<'a>, Error> {
         self.at += 1;
         let mut out = Vec::new();
         loop {
@@ -188,7 +248,7 @@ impl<'a> Parser<'a> {
             if self.peek() == Some(']') {
                 break;
             }
-            out.push(self.value(depth + 1)?);
+            out.push(self.raw_value(depth + 1)?);
             self.blank()?;
             match self.peek() {
                 Some(',') => self.at += 1,
@@ -197,26 +257,26 @@ impl<'a> Parser<'a> {
             }
         }
         self.at += 1;
-        Ok(Value::Array(out))
+        Ok(RawValue::Array(out))
     }
 
-    fn object(&mut self, depth: usize) -> Result<Value, Error> {
+    fn raw_object(&mut self, depth: usize) -> Result<RawValue<'a>, Error> {
         self.at += 1;
-        let mut out: Vec<(String, Value)> = Vec::new();
-        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut out: Vec<(Cow<'a, str>, RawValue<'a>)> = Vec::new();
+        let mut index: HashMap<Cow<'a, str>, usize> = HashMap::new();
         loop {
             self.blank()?;
             let key = match self.peek() {
                 Some('}') => break,
-                Some('"') | Some('\'') => self.string()?,
-                _ => self.name()?,
+                Some('"') | Some('\'') => self.string_cow()?,
+                _ => self.name_cow()?,
             };
             self.blank()?;
             if self.peek() != Some(':') {
                 return Err(self.error("expected ':'"));
             }
             self.at += 1;
-            let v = self.value(depth + 1)?;
+            let v = self.raw_value(depth + 1)?;
             if out.len() == INDEX_FROM && index.is_empty() {
                 for (i, (k, _)) in out.iter().enumerate() {
                     index.insert(k.clone(), i);
@@ -244,12 +304,34 @@ impl<'a> Parser<'a> {
             }
         }
         self.at += 1;
-        Ok(Value::Object(Object::from_members(out)))
+        Ok(RawValue::Object(out))
     }
 
-    /// An unquoted key.
-    fn name(&mut self) -> Result<String, Error> {
-        let mut out = String::new();
+    /// An unquoted key, borrowed from the input when it contains no `\u` escapes.
+    fn name_cow(&mut self) -> Result<Cow<'a, str>, Error> {
+        let start = self.at;
+        let mut first = true;
+        while let Some(c) = self.peek() {
+            if c == '\\' {
+                let out = String::from(&self.text[start..self.at]);
+                return Ok(Cow::Owned(self.name_rest(out)?));
+            }
+            if !is_name_char(c) {
+                break;
+            }
+            if first && !is_name_start(c) {
+                return Err(self.error_at(self.at, "character not allowed in an unquoted key"));
+            }
+            first = false;
+            self.at += c.len_utf8();
+        }
+        if self.at == start {
+            return Err(self.error("expected a key or '}'"));
+        }
+        Ok(Cow::Borrowed(&self.text[start..self.at]))
+    }
+
+    fn name_rest(&mut self, mut out: String) -> Result<String, Error> {
         loop {
             let at = self.at;
             let c = match self.peek() {
@@ -282,25 +364,35 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
-    fn string(&mut self) -> Result<String, Error> {
+    /// A quoted string, borrowed from the input when it contains no escapes.
+    fn string_cow(&mut self) -> Result<Cow<'a, str>, Error> {
         let start = self.at;
         let quote = self.next();
-        let mut out = String::new();
+        let quote_byte = match quote {
+            Some('"') => b'"',
+            _ => b'\'',
+        };
+        let content_start = self.at;
+        let rest = self.rest();
+        let plain = rest
+            .bytes()
+            .position(|b| b == quote_byte || matches!(b, b'\\' | b'\n' | b'\r'))
+            .unwrap_or_else(|| rest.len());
+        self.at += plain;
+        if self.peek() == quote {
+            let borrowed = &self.text[content_start..self.at];
+            self.at += 1;
+            return Ok(Cow::Borrowed(borrowed));
+        }
+
+        let mut out = String::from(&self.text[content_start..self.at]);
         loop {
-            // Copy the plain part in one go.
-            let rest = self.rest();
-            let plain = rest
-                .bytes()
-                .position(|b| matches!(b, b'"' | b'\'' | b'\\' | b'\n' | b'\r'))
-                .unwrap_or_else(|| rest.len());
-            out.push_str(&rest[..plain]);
-            self.at += plain;
             let at = self.at;
             let Some(c) = self.next() else {
                 return Err(self.error_at(start, "string is not closed"));
             };
             if Some(c) == quote {
-                return Ok(out);
+                return Ok(Cow::Owned(out));
             }
             if c == '\n' || c == '\r' {
                 return Err(self.error_at(start, "string is not closed"));
@@ -340,6 +432,14 @@ impl<'a> Parser<'a> {
                 Some(c) if is_line_end(c) => {}
                 Some(c) => out.push(c),
             }
+            // Copy the next plain run in one go.
+            let rest = self.rest();
+            let plain = rest
+                .bytes()
+                .position(|b| b == quote_byte || matches!(b, b'\\' | b'\n' | b'\r'))
+                .unwrap_or_else(|| rest.len());
+            out.push_str(&rest[..plain]);
+            self.at += plain;
         }
     }
 
@@ -494,5 +594,30 @@ mod tests {
         assert!(!p.word("null"));
         assert_eq!(p.at, 0);
         assert!(p.word("nullable"));
+    }
+
+    #[test]
+    fn plain_strings_and_keys_are_borrowed() {
+        match parse_raw("{ plainKey: \"it's plain\", escaped: 'a\\nb' }").unwrap() {
+            RawValue::Object(members) => {
+                assert_eq!(members.len(), 2);
+                assert!(members[0].0.is_borrowed());
+                match &members[0].1 {
+                    RawValue::String(s) => {
+                        assert!(s.is_borrowed());
+                        assert_eq!(s.as_ref(), "it's plain");
+                    }
+                    _ => panic!("expected string"),
+                }
+                match &members[1].1 {
+                    RawValue::String(s) => {
+                        assert!(s.is_owned());
+                        assert_eq!(s.as_ref(), "a\nb");
+                    }
+                    _ => panic!("expected string"),
+                }
+            }
+            _ => panic!("expected object"),
+        }
     }
 }

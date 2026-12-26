@@ -19,8 +19,32 @@ use crate::{
 ///
 /// Fails when a map key is not a string, a number, a boolean or a unit variant,
 /// or when an integer does not fit 64 bits.
+///
+/// # Examples
+///
+/// ```
+/// use serde::Serialize;
+///
+/// #[derive(Serialize)]
+/// struct Item {
+///     name: String,
+///     count: u32,
+/// }
+///
+/// let text = json5::to_string(&Item {
+///     name: "bolt".to_string(),
+///     count: 12,
+/// })
+/// .unwrap();
+/// assert_eq!(text, "{name:\"bolt\",count:12}");
+/// ```
 pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
-    Ok(format(&to_value(value)?, false))
+    let mut ser = TextSerializer {
+        out: String::new(),
+        indent: None,
+    };
+    value.serialize(&mut ser)?;
+    Ok(ser.out)
 }
 
 /// Serializes `value` as JSON5 with one member per line, two spaces of
@@ -38,7 +62,12 @@ pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
 /// assert_eq!(text, "{\n  a: [\n    1,\n    2,\n  ],\n  \"b c\": {},\n}");
 /// ```
 pub fn to_string_pretty<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
-    Ok(format(&to_value(value)?, true))
+    let mut ser = TextSerializer {
+        out: String::new(),
+        indent: Some(0),
+    };
+    value.serialize(&mut ser)?;
+    Ok(ser.out)
 }
 
 /// Serializes `value` into a [`Value`].
@@ -46,6 +75,22 @@ pub fn to_string_pretty<T: Serialize + ?Sized>(value: &T) -> Result<String, Erro
 /// # Errors
 ///
 /// As [`to_string`].
+///
+/// # Examples
+///
+/// ```
+/// use serde::Serialize;
+///
+/// #[derive(Serialize)]
+/// struct Point {
+///     x: i32,
+///     y: i32,
+/// }
+///
+/// let v = json5::to_value(&Point { x: 1, y: 2 }).unwrap();
+/// assert_eq!(v.get("x").and_then(|n| n.as_i64()), Some(1));
+/// assert_eq!(v.get("y").and_then(|n| n.as_i64()), Some(2));
+/// ```
 pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, Error> {
     value.serialize(ValueSerializer)
 }
@@ -56,12 +101,36 @@ pub(crate) fn format(v: &Value, pretty: bool) -> String {
     out
 }
 
+fn write_key(k: &str, out: &mut String) {
+    if is_plain(k) {
+        out.push_str(k);
+    } else {
+        write_string(k, out);
+    }
+}
+
+fn write_float(x: f64, out: &mut String) {
+    if x.is_nan() {
+        out.push_str("NaN");
+    } else if x.is_infinite() {
+        out.push_str(if x > 0.0 { "Infinity" } else { "-Infinity" });
+    } else {
+        let _ = std::fmt::write(out, format_args!("{x:?}"));
+    }
+}
+
 /// Writes `v`; `indent` is its depth in pretty text and `None` in compact text.
 fn write_value(v: &Value, indent: Option<usize>, out: &mut String) {
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(n.to_string().as_str()),
+        Value::Number(Number::PosInt(n)) => {
+            let _ = std::fmt::write(out, format_args!("{n}"));
+        }
+        Value::Number(Number::NegInt(n)) => {
+            let _ = std::fmt::write(out, format_args!("{n}"));
+        }
+        Value::Number(Number::Float(x)) => write_float(*x, out),
         Value::String(s) => write_string(s.as_str(), out),
         Value::Array(a) => {
             out.push('[');
@@ -76,11 +145,7 @@ fn write_value(v: &Value, indent: Option<usize>, out: &mut String) {
             out.push('{');
             for (i, (k, x)) in o.members().iter().enumerate() {
                 separate(i, indent, out);
-                if is_plain(k.as_str()) {
-                    out.push_str(k.as_str());
-                } else {
-                    write_string(k.as_str(), out);
-                }
+                write_key(k.as_str(), out);
                 out.push_str(if indent.is_some() { ": " } else { ":" });
                 write_value(x, indent.map(|n| n + 1), out);
             }
@@ -146,6 +211,654 @@ fn write_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
+fn f32_to_f64(v: f32) -> f64 {
+    // Through text, so that 0.1 does not become 0.10000000149011612.
+    if v.is_finite() {
+        v.to_string().parse().unwrap_or(v as f64)
+    } else {
+        v as f64
+    }
+}
+
+fn too_large() -> Error {
+    Error::data("integer does not fit 64 bits".to_string())
+}
+
+// --- Direct streaming serializer (no intermediate Value DOM) -----------------
+
+struct TextSerializer {
+    out: String,
+    indent: Option<usize>,
+}
+
+impl<'a> Serializer for &'a mut TextSerializer {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = TextSeq<'a>;
+    type SerializeTuple = TextSeq<'a>;
+    type SerializeTupleStruct = TextSeq<'a>;
+    type SerializeTupleVariant = TextSeq<'a>;
+    type SerializeMap = TextMap<'a>;
+    type SerializeStruct = TextMap<'a>;
+    type SerializeStructVariant = TextMap<'a>;
+
+    fn serialize_bool(self, v: bool) -> Result<(), Error> {
+        self.out.push_str(if v { "true" } else { "false" });
+        Ok(())
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<(), Error> {
+        self.serialize_i64(v as i64)
+    }
+
+    fn serialize_i16(self, v: i16) -> Result<(), Error> {
+        self.serialize_i64(v as i64)
+    }
+
+    fn serialize_i32(self, v: i32) -> Result<(), Error> {
+        self.serialize_i64(v as i64)
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<(), Error> {
+        let _ = std::fmt::write(&mut self.out, format_args!("{v}"));
+        Ok(())
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<(), Error> {
+        if v >= i64::MIN as i128 && v < 0 {
+            self.serialize_i64(v as i64)
+        } else if v >= 0 && v <= u64::MAX as i128 {
+            self.serialize_u64(v as u64)
+        } else {
+            Err(too_large())
+        }
+    }
+
+    fn serialize_u8(self, v: u8) -> Result<(), Error> {
+        self.serialize_u64(v as u64)
+    }
+
+    fn serialize_u16(self, v: u16) -> Result<(), Error> {
+        self.serialize_u64(v as u64)
+    }
+
+    fn serialize_u32(self, v: u32) -> Result<(), Error> {
+        self.serialize_u64(v as u64)
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<(), Error> {
+        let _ = std::fmt::write(&mut self.out, format_args!("{v}"));
+        Ok(())
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<(), Error> {
+        if v > u64::MAX as u128 {
+            return Err(too_large());
+        }
+        self.serialize_u64(v as u64)
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<(), Error> {
+        write_float(f32_to_f64(v), &mut self.out);
+        Ok(())
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<(), Error> {
+        write_float(v, &mut self.out);
+        Ok(())
+    }
+
+    fn serialize_char(self, v: char) -> Result<(), Error> {
+        let mut s = String::new();
+        s.push(v);
+        write_string(s.as_str(), &mut self.out);
+        Ok(())
+    }
+
+    fn serialize_str(self, v: &str) -> Result<(), Error> {
+        write_string(v, &mut self.out);
+        Ok(())
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<(), Error> {
+        let mut seq = self.serialize_seq(Some(v.len()))?;
+        for b in v {
+            SerializeSeq::serialize_element(&mut seq, b)?;
+        }
+        SerializeSeq::end(seq)
+    }
+
+    fn serialize_none(self) -> Result<(), Error> {
+        self.out.push_str("null");
+        Ok(())
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<(), Error> {
+        self.out.push_str("null");
+        Ok(())
+    }
+
+    fn serialize_unit_struct(self, _name: &str) -> Result<(), Error> {
+        self.out.push_str("null");
+        Ok(())
+    }
+
+    fn serialize_unit_variant(self, _name: &str, _index: u32, variant: &str) -> Result<(), Error> {
+        write_string(variant, &mut self.out);
+        Ok(())
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        value: &T,
+    ) -> Result<(), Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        _index: u32,
+        variant: &str,
+        value: &T,
+    ) -> Result<(), Error> {
+        let outer = self.indent;
+        self.out.push('{');
+        separate(0, outer, &mut self.out);
+        write_key(variant, &mut self.out);
+        self.out.push_str(if outer.is_some() { ": " } else { ":" });
+        self.indent = outer.map(|n| n + 1);
+        let res = value.serialize(&mut *self);
+        self.indent = outer;
+        res?;
+        close(false, outer, &mut self.out);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<TextSeq<'a>, Error> {
+        let outer = self.indent;
+        self.out.push('[');
+        self.indent = outer.map(|n| n + 1);
+        Ok(TextSeq {
+            ser: self,
+            outer,
+            wrapper_outer: None,
+            count: 0,
+        })
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<TextSeq<'a>, Error> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_struct(self, _name: &str, len: usize) -> Result<TextSeq<'a>, Error> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &str,
+        _index: u32,
+        variant: &str,
+        _len: usize,
+    ) -> Result<TextSeq<'a>, Error> {
+        let outer = self.indent;
+        self.out.push('{');
+        separate(0, outer, &mut self.out);
+        write_key(variant, &mut self.out);
+        self.out
+            .push_str(if outer.is_some() { ": [" } else { ":[" });
+        let inner = outer.map(|n| n + 1);
+        self.indent = inner.map(|n| n + 1);
+        Ok(TextSeq {
+            ser: self,
+            outer: inner,
+            wrapper_outer: Some(outer),
+            count: 0,
+        })
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<TextMap<'a>, Error> {
+        let outer = self.indent;
+        self.out.push('{');
+        self.indent = outer.map(|n| n + 1);
+        Ok(TextMap {
+            ser: self,
+            outer,
+            wrapper_outer: None,
+            count: 0,
+            has_key: false,
+        })
+    }
+
+    fn serialize_struct(self, _name: &str, len: usize) -> Result<TextMap<'a>, Error> {
+        self.serialize_map(Some(len))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &str,
+        _index: u32,
+        variant: &str,
+        _len: usize,
+    ) -> Result<TextMap<'a>, Error> {
+        let outer = self.indent;
+        self.out.push('{');
+        separate(0, outer, &mut self.out);
+        write_key(variant, &mut self.out);
+        self.out
+            .push_str(if outer.is_some() { ": {" } else { ":{" });
+        let inner = outer.map(|n| n + 1);
+        self.indent = inner.map(|n| n + 1);
+        Ok(TextMap {
+            ser: self,
+            outer: inner,
+            wrapper_outer: Some(outer),
+            count: 0,
+            has_key: false,
+        })
+    }
+}
+
+struct TextSeq<'a> {
+    ser: &'a mut TextSerializer,
+    outer: Option<usize>,
+    wrapper_outer: Option<Option<usize>>,
+    count: usize,
+}
+
+impl<'a> TextSeq<'a> {
+    fn add<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        separate(self.count, self.outer, &mut self.ser.out);
+        self.count += 1;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn done(self) -> Result<(), Error> {
+        close(self.count == 0, self.outer, &mut self.ser.out);
+        self.ser.out.push(']');
+        match self.wrapper_outer {
+            Some(wrapper) => {
+                close(false, wrapper, &mut self.ser.out);
+                self.ser.out.push('}');
+                self.ser.indent = wrapper;
+            }
+            None => {
+                self.ser.indent = self.outer;
+            }
+        }
+        Ok(())
+    }
+}
+
+macro_rules! text_seq {
+    ($($trait:ident $method:ident;)*) => {
+        $(impl<'a> $trait for TextSeq<'a> {
+            type Ok = ();
+            type Error = Error;
+
+            fn $method<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+                self.add(value)
+            }
+
+            fn end(self) -> Result<(), Error> {
+                self.done()
+            }
+        })*
+    };
+}
+
+text_seq! {
+    SerializeSeq serialize_element;
+    SerializeTuple serialize_element;
+    SerializeTupleStruct serialize_field;
+    SerializeTupleVariant serialize_field;
+}
+
+struct TextMap<'a> {
+    ser: &'a mut TextSerializer,
+    outer: Option<usize>,
+    wrapper_outer: Option<Option<usize>>,
+    count: usize,
+    has_key: bool,
+}
+
+impl<'a> TextMap<'a> {
+    fn done(self) -> Result<(), Error> {
+        close(self.count == 0, self.outer, &mut self.ser.out);
+        self.ser.out.push('}');
+        match self.wrapper_outer {
+            Some(wrapper) => {
+                close(false, wrapper, &mut self.ser.out);
+                self.ser.out.push('}');
+                self.ser.indent = wrapper;
+            }
+            None => {
+                self.ser.indent = self.outer;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> SerializeMap for TextMap<'a> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Error> {
+        separate(self.count, self.outer, &mut self.ser.out);
+        key.serialize(KeySerializer {
+            out: &mut self.ser.out,
+        })?;
+        self.ser
+            .out
+            .push_str(if self.outer.is_some() { ": " } else { ":" });
+        self.count += 1;
+        self.has_key = true;
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        if !self.has_key {
+            return Err(Error::data("value written before its key".to_string()));
+        }
+        self.has_key = false;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<(), Error> {
+        self.done()
+    }
+}
+
+macro_rules! text_fields {
+    ($($trait:ident)*) => {
+        $(impl<'a> $trait for TextMap<'a> {
+            type Ok = ();
+            type Error = Error;
+
+            fn serialize_field<T: Serialize + ?Sized>(
+                &mut self,
+                key: &str,
+                value: &T,
+            ) -> Result<(), Error> {
+                separate(self.count, self.outer, &mut self.ser.out);
+                write_key(key, &mut self.ser.out);
+                self.ser
+                    .out
+                    .push_str(if self.outer.is_some() { ": " } else { ":" });
+                self.count += 1;
+                value.serialize(&mut *self.ser)
+            }
+
+            fn end(self) -> Result<(), Error> {
+                self.done()
+            }
+        })*
+    };
+}
+
+text_fields! { SerializeStruct SerializeStructVariant }
+
+struct Impossible;
+
+macro_rules! impossible_seq {
+    ($($trait:ident $method:ident;)*) => {
+        $(impl $trait for Impossible {
+            type Ok = ();
+            type Error = Error;
+
+            fn $method<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<(), Error> {
+                unreachable!()
+            }
+
+            fn end(self) -> Result<(), Error> {
+                unreachable!()
+            }
+        })*
+    };
+}
+
+impossible_seq! {
+    SerializeSeq serialize_element;
+    SerializeTuple serialize_element;
+    SerializeTupleStruct serialize_field;
+    SerializeTupleVariant serialize_field;
+}
+
+impl SerializeMap for Impossible {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, _key: &T) -> Result<(), Error> {
+        unreachable!()
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<(), Error> {
+        unreachable!()
+    }
+
+    fn end(self) -> Result<(), Error> {
+        unreachable!()
+    }
+}
+
+macro_rules! impossible_fields {
+    ($($trait:ident)*) => {
+        $(impl $trait for Impossible {
+            type Ok = ();
+            type Error = Error;
+
+            fn serialize_field<T: Serialize + ?Sized>(
+                &mut self,
+                _key: &str,
+                _value: &T,
+            ) -> Result<(), Error> {
+                unreachable!()
+            }
+
+            fn end(self) -> Result<(), Error> {
+                unreachable!()
+            }
+        })*
+    };
+}
+
+impossible_fields! { SerializeStruct SerializeStructVariant }
+
+fn bad_key(kind: &str) -> Error {
+    Error::data(format!("map key must be a string, got {kind}"))
+}
+
+struct KeySerializer<'a> {
+    out: &'a mut String,
+}
+
+impl<'a> Serializer for KeySerializer<'a> {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = Impossible;
+    type SerializeTuple = Impossible;
+    type SerializeTupleStruct = Impossible;
+    type SerializeTupleVariant = Impossible;
+    type SerializeMap = Impossible;
+    type SerializeStruct = Impossible;
+    type SerializeStructVariant = Impossible;
+
+    fn serialize_bool(self, v: bool) -> Result<(), Error> {
+        self.out.push_str(if v { "true" } else { "false" });
+        Ok(())
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<(), Error> {
+        self.serialize_i64(v as i64)
+    }
+
+    fn serialize_i16(self, v: i16) -> Result<(), Error> {
+        self.serialize_i64(v as i64)
+    }
+
+    fn serialize_i32(self, v: i32) -> Result<(), Error> {
+        self.serialize_i64(v as i64)
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<(), Error> {
+        self.out.push('"');
+        let _ = std::fmt::write(self.out, format_args!("{v}"));
+        self.out.push('"');
+        Ok(())
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<(), Error> {
+        if v >= i64::MIN as i128 && v < 0 {
+            self.serialize_i64(v as i64)
+        } else if v >= 0 && v <= u64::MAX as i128 {
+            self.serialize_u64(v as u64)
+        } else {
+            Err(too_large())
+        }
+    }
+
+    fn serialize_u8(self, v: u8) -> Result<(), Error> {
+        self.serialize_u64(v as u64)
+    }
+
+    fn serialize_u16(self, v: u16) -> Result<(), Error> {
+        self.serialize_u64(v as u64)
+    }
+
+    fn serialize_u32(self, v: u32) -> Result<(), Error> {
+        self.serialize_u64(v as u64)
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<(), Error> {
+        self.out.push('"');
+        let _ = std::fmt::write(self.out, format_args!("{v}"));
+        self.out.push('"');
+        Ok(())
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<(), Error> {
+        if v > u64::MAX as u128 {
+            return Err(too_large());
+        }
+        self.serialize_u64(v as u64)
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<(), Error> {
+        self.serialize_f64(f32_to_f64(v))
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<(), Error> {
+        let s = Number::Float(v).to_string();
+        write_key(s.as_str(), self.out);
+        Ok(())
+    }
+
+    fn serialize_char(self, v: char) -> Result<(), Error> {
+        let mut s = String::new();
+        s.push(v);
+        write_key(s.as_str(), self.out);
+        Ok(())
+    }
+
+    fn serialize_str(self, v: &str) -> Result<(), Error> {
+        write_key(v, self.out);
+        Ok(())
+    }
+
+    fn serialize_bytes(self, _v: &[u8]) -> Result<(), Error> {
+        Err(bad_key("an array"))
+    }
+
+    fn serialize_none(self) -> Result<(), Error> {
+        Err(bad_key("null"))
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<(), Error> {
+        Err(bad_key("null"))
+    }
+
+    fn serialize_unit_struct(self, _name: &str) -> Result<(), Error> {
+        Err(bad_key("null"))
+    }
+
+    fn serialize_unit_variant(self, _name: &str, _index: u32, variant: &str) -> Result<(), Error> {
+        write_key(variant, self.out);
+        Ok(())
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        value: &T,
+    ) -> Result<(), Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        _index: u32,
+        _variant: &str,
+        _value: &T,
+    ) -> Result<(), Error> {
+        Err(bad_key("an object"))
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Impossible, Error> {
+        Err(bad_key("an array"))
+    }
+
+    fn serialize_tuple(self, _len: usize) -> Result<Impossible, Error> {
+        Err(bad_key("an array"))
+    }
+
+    fn serialize_tuple_struct(self, _name: &str, _len: usize) -> Result<Impossible, Error> {
+        Err(bad_key("an array"))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &str,
+        _index: u32,
+        _variant: &str,
+        _len: usize,
+    ) -> Result<Impossible, Error> {
+        Err(bad_key("an object"))
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<Impossible, Error> {
+        Err(bad_key("an object"))
+    }
+
+    fn serialize_struct(self, _name: &str, _len: usize) -> Result<Impossible, Error> {
+        Err(bad_key("an object"))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &str,
+        _index: u32,
+        _variant: &str,
+        _len: usize,
+    ) -> Result<Impossible, Error> {
+        Err(bad_key("an object"))
+    }
+}
+
+// --- Value DOM serializer ----------------------------------------------------
+
 impl Serialize for Value {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -168,10 +881,6 @@ impl Serialize for Value {
 }
 
 struct ValueSerializer;
-
-fn too_large() -> Error {
-    Error::data("integer does not fit 64 bits".to_string())
-}
 
 impl Serializer for ValueSerializer {
     type Ok = Value;
@@ -227,13 +936,7 @@ impl Serializer for ValueSerializer {
         Ok(Value::from(v as u64))
     }
     fn serialize_f32(self, v: f32) -> Result<Value, Error> {
-        // Through text, so that 0.1 does not become 0.10000000149011612.
-        let x = if v.is_finite() {
-            v.to_string().parse().unwrap_or(v as f64)
-        } else {
-            v as f64
-        };
-        Ok(Value::from(x))
+        Ok(Value::from(f32_to_f64(v)))
     }
     fn serialize_f64(self, v: f64) -> Result<Value, Error> {
         Ok(Value::from(v))
@@ -258,33 +961,33 @@ impl Serializer for ValueSerializer {
     fn serialize_unit(self) -> Result<Value, Error> {
         Ok(Value::Null)
     }
-    fn serialize_unit_struct(self, _name: &'static str) -> Result<Value, Error> {
+    fn serialize_unit_struct(self, _name: &str) -> Result<Value, Error> {
         Ok(Value::Null)
     }
     fn serialize_unit_variant(
         self,
-        _name: &'static str,
+        _name: &str,
         _index: u32,
-        variant: &'static str,
+        variant: &str,
     ) -> Result<Value, Error> {
         Ok(Value::from(variant))
     }
     fn serialize_newtype_struct<T: Serialize + ?Sized>(
         self,
-        _name: &'static str,
+        _name: &str,
         value: &T,
     ) -> Result<Value, Error> {
         value.serialize(self)
     }
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
-        _name: &'static str,
+        _name: &str,
         _index: u32,
-        variant: &'static str,
+        variant: &str,
         value: &T,
     ) -> Result<Value, Error> {
         let v = to_value(value)?;
-        Ok(wrap(Some(variant), v))
+        Ok(wrap(Some(variant.to_string()), v))
     }
     fn serialize_seq(self, len: Option<usize>) -> Result<List, Error> {
         Ok(List::new(None, len.unwrap_or(0)))
@@ -292,51 +995,51 @@ impl Serializer for ValueSerializer {
     fn serialize_tuple(self, len: usize) -> Result<List, Error> {
         Ok(List::new(None, len))
     }
-    fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<List, Error> {
+    fn serialize_tuple_struct(self, _name: &str, len: usize) -> Result<List, Error> {
         Ok(List::new(None, len))
     }
     fn serialize_tuple_variant(
         self,
-        _name: &'static str,
+        _name: &str,
         _index: u32,
-        variant: &'static str,
+        variant: &str,
         len: usize,
     ) -> Result<List, Error> {
-        Ok(List::new(Some(variant), len))
+        Ok(List::new(Some(variant.to_string()), len))
     }
     fn serialize_map(self, _len: Option<usize>) -> Result<Fields, Error> {
         Ok(Fields::new(None))
     }
-    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Fields, Error> {
+    fn serialize_struct(self, _name: &str, _len: usize) -> Result<Fields, Error> {
         Ok(Fields::new(None))
     }
     fn serialize_struct_variant(
         self,
-        _name: &'static str,
+        _name: &str,
         _index: u32,
-        variant: &'static str,
+        variant: &str,
         _len: usize,
     ) -> Result<Fields, Error> {
-        Ok(Fields::new(Some(variant)))
+        Ok(Fields::new(Some(variant.to_string())))
     }
 }
 
 /// Puts the payload of an enum variant into an object.
-fn wrap(variant: Option<&'static str>, v: Value) -> Value {
+fn wrap(variant: Option<String>, v: Value) -> Value {
     match variant {
-        Some(name) => Value::Object(Object::from_members(vec![(name.to_string(), v)])),
+        Some(name) => Value::Object(Object::from_members(vec![(name, v)])),
         None => v,
     }
 }
 
 /// Collects the elements of sequences and tuples.
 struct List {
-    variant: Option<&'static str>,
+    variant: Option<String>,
     items: Vec<Value>,
 }
 
 impl List {
-    fn new(variant: Option<&'static str>, len: usize) -> List {
+    fn new(variant: Option<String>, len: usize) -> List {
         List {
             variant,
             // The length is a hint which may come from outside.
@@ -378,13 +1081,13 @@ list! {
 
 /// Collects the members of maps and structs.
 struct Fields {
-    variant: Option<&'static str>,
+    variant: Option<String>,
     members: Vec<(String, Value)>,
     key: Option<String>,
 }
 
 impl Fields {
-    fn new(variant: Option<&'static str>) -> Fields {
+    fn new(variant: Option<String>) -> Fields {
         Fields {
             variant,
             members: Vec::new(),
@@ -392,7 +1095,7 @@ impl Fields {
         }
     }
 
-    fn add<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), Error> {
+    fn add<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<(), Error> {
         self.members.push((key.to_string(), to_value(value)?));
         Ok(())
     }
@@ -415,12 +1118,7 @@ impl SerializeMap for Fields {
             Value::Number(n) => n.to_string(),
             Value::Bool(b) => b.to_string(),
             other => {
-                return Err(Error::data(
-                    format!(
-                    "map key must be a string, got {}",
-                    other.type_str()
-                ),
-                ));
+                return Err(bad_key(other.type_str()));
             }
         });
         Ok(())
@@ -448,7 +1146,7 @@ macro_rules! fields {
             type Error = Error;
             fn serialize_field<T: Serialize + ?Sized>(
                 &mut self,
-                key: &'static str,
+                key: &str,
                 value: &T,
             ) -> Result<(), Error> {
                 self.add(key, value)
@@ -464,7 +1162,27 @@ fields! { SerializeStruct SerializeStructVariant }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use serde::Serialize;
+
     use super::*;
+
+    #[derive(Serialize)]
+    enum Kind {
+        Unit,
+        Newtype(i32),
+        Tuple(i32, bool),
+        Struct { a: String, b: Vec<u8> },
+    }
+
+    #[derive(Serialize)]
+    struct Payload {
+        kinds: Vec<Kind>,
+        nums: BTreeMap<i32, f32>,
+        empty: Vec<i32>,
+        opt: Option<u64>,
+    }
 
     #[test]
     fn only_ascii_names_go_without_quotes() {
@@ -474,5 +1192,29 @@ mod tests {
         for key in ["", "1a", "a-b", "é", "a b"] {
             assert!(!is_plain(key));
         }
+    }
+
+    #[test]
+    fn direct_serializer_matches_value_format() {
+        let mut nums = BTreeMap::new();
+        nums.insert(-1, 0.1f32);
+        nums.insert(2, f32::INFINITY);
+        let payload = Payload {
+            kinds: vec![
+                Kind::Unit,
+                Kind::Newtype(42),
+                Kind::Tuple(1, true),
+                Kind::Struct {
+                    a: "hi\n".to_string(),
+                    b: vec![1, 2],
+                },
+            ],
+            nums,
+            empty: Vec::new(),
+            opt: None,
+        };
+        let dom = to_value(&payload).unwrap();
+        assert_eq!(to_string(&payload).unwrap(), format(&dom, false));
+        assert_eq!(to_string_pretty(&payload).unwrap(), format(&dom, true));
     }
 }

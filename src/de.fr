@@ -1,6 +1,6 @@
 //! Deserialization via `serde::Deserializer`.
 
-use std::{fmt, vec::IntoIter};
+use std::{borrow::Cow, fmt, vec::IntoIter};
 
 use serde::de::{
     Deserialize, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
@@ -9,17 +9,38 @@ use serde::de::{
 
 use crate::{
     error::Error,
-    parser::parse,
+    parser::{RawValue, parse_raw},
     value::{Number, Object, Value},
 };
 
 /// Parses a JSON5 document and deserializes it into `T`.
 ///
+/// Strings and unquoted keys without escape sequences are borrowed directly
+/// from `text`, enabling zero-copy deserialization into `&'de str` or
+/// `Cow<'de, str>`.
+///
 /// # Errors
 ///
 /// Fails when `text` is not valid JSON5 or does not fit `T`.
-pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
-    from_value(parse(text)?)
+///
+/// # Examples
+///
+/// ```
+/// use serde::Deserialize;
+///
+/// #[derive(Deserialize, Debug, PartialEq)]
+/// struct Entry<'a> {
+///     name: &'a str,
+///     count: u32,
+/// }
+///
+/// let entry: Entry = json5::from_str("{ name: 'widgets', count: 0x10, }").unwrap();
+/// assert_eq!(entry, Entry { name: "widgets", count: 16 });
+/// ```
+pub fn from_str<'de, T: Deserialize<'de>>(text: &'de str) -> Result<T, Error> {
+    T::deserialize(ValueDeserializer {
+        value: parse_raw(text)?,
+    })
 }
 
 /// Deserializes a [`Value`] into `T`.
@@ -27,12 +48,30 @@ pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
 /// # Errors
 ///
 /// Fails when the value does not fit `T`.
+///
+/// # Examples
+///
+/// ```
+/// use serde::Deserialize;
+///
+/// #[derive(Deserialize, Debug, PartialEq)]
+/// struct Point {
+///     x: i32,
+///     y: i32,
+/// }
+///
+/// let value = json5::parse("{ x: 3, y: 4 }").unwrap();
+/// let point: Point = json5::from_value(value).unwrap();
+/// assert_eq!(point, Point { x: 3, y: 4 });
+/// ```
 pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
-    T::deserialize(ValueDeserializer { value })
+    T::deserialize(ValueDeserializer {
+        value: RawValue::from_value(value),
+    })
 }
 
-struct ValueDeserializer {
-    value: Value,
+struct ValueDeserializer<'de> {
+    value: RawValue<'de>,
 }
 
 macro_rules! forward_to_any {
@@ -43,18 +82,19 @@ macro_rules! forward_to_any {
     };
 }
 
-impl<'de> Deserializer<'de> for ValueDeserializer {
+impl<'de> Deserializer<'de> for ValueDeserializer<'de> {
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match self.value {
-            Value::Null => visitor.visit_unit(),
-            Value::Bool(b) => visitor.visit_bool(b),
-            Value::Number(Number::PosInt(n)) => visitor.visit_u64(n),
-            Value::Number(Number::NegInt(n)) => visitor.visit_i64(n),
-            Value::Number(Number::Float(x)) => visitor.visit_f64(x),
-            Value::String(s) => visitor.visit_string(s),
-            Value::Array(a) => {
+            RawValue::Null => visitor.visit_unit(),
+            RawValue::Bool(b) => visitor.visit_bool(b),
+            RawValue::Number(Number::PosInt(n)) => visitor.visit_u64(n),
+            RawValue::Number(Number::NegInt(n)) => visitor.visit_i64(n),
+            RawValue::Number(Number::Float(x)) => visitor.visit_f64(x),
+            RawValue::String(Cow::Borrowed(s)) => visitor.visit_borrowed_str(s),
+            RawValue::String(Cow::Owned(s)) => visitor.visit_string(s),
+            RawValue::Array(a) => {
                 let len = a.len();
                 let mut seq = Elements {
                     items: a.into_iter(),
@@ -65,8 +105,8 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
                 }
                 Ok(v)
             }
-            Value::Object(o) => visitor.visit_map(Members {
-                items: o.into_members().into_iter(),
+            RawValue::Object(o) => visitor.visit_map(Members {
+                items: o.into_iter(),
                 value: None,
             }),
         }
@@ -82,14 +122,14 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match self.value {
-            Value::Null => visitor.visit_none(),
+            RawValue::Null => visitor.visit_none(),
             _ => visitor.visit_some(self),
         }
     }
 
     fn deserialize_unit_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        _name: &str,
         visitor: V,
     ) -> Result<V::Value, Error> {
         self.deserialize_any(visitor)
@@ -97,7 +137,7 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        _name: &str,
         visitor: V,
     ) -> Result<V::Value, Error> {
         visitor.visit_newtype_struct(self)
@@ -113,7 +153,7 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
 
     fn deserialize_tuple_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        _name: &str,
         _len: usize,
         visitor: V,
     ) -> Result<V::Value, Error> {
@@ -122,8 +162,8 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
 
     fn deserialize_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
-        _fields: &'static [&'static str],
+        _name: &str,
+        _fields: &[&str],
         visitor: V,
     ) -> Result<V::Value, Error> {
         self.deserialize_any(visitor)
@@ -131,17 +171,17 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
 
     fn deserialize_enum<V: Visitor<'de>>(
         self,
-        _name: &'static str,
-        _variants: &'static [&'static str],
+        _name: &str,
+        _variants: &[&str],
         visitor: V,
     ) -> Result<V::Value, Error> {
         match self.value {
-            Value::String(variant) => visitor.visit_enum(Variant {
+            RawValue::String(variant) => visitor.visit_enum(Variant {
                 variant,
                 value: None,
             }),
-            Value::Object(o) if o.len() == 1 => {
-                let (variant, value) = o.into_members().remove(0);
+            RawValue::Object(mut o) if o.len() == 1 => {
+                let (variant, value) = o.remove(0);
                 visitor.visit_enum(Variant {
                     variant,
                     value: Some(value),
@@ -157,11 +197,11 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
     }
 }
 
-struct Elements {
-    items: IntoIter<Value>,
+struct Elements<'de> {
+    items: IntoIter<RawValue<'de>>,
 }
 
-impl<'de, 'a> SeqAccess<'de> for &'a mut Elements {
+impl<'de, 'a> SeqAccess<'de> for &'a mut Elements<'de> {
     type Error = Error;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(
@@ -179,12 +219,12 @@ impl<'de, 'a> SeqAccess<'de> for &'a mut Elements {
     }
 }
 
-struct Members {
-    items: IntoIter<(String, Value)>,
-    value: Option<Value>,
+struct Members<'de> {
+    items: IntoIter<(Cow<'de, str>, RawValue<'de>)>,
+    value: Option<RawValue<'de>>,
 }
 
-impl<'de> MapAccess<'de> for Members {
+impl<'de> MapAccess<'de> for Members<'de> {
     type Error = Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
@@ -212,9 +252,36 @@ impl<'de> MapAccess<'de> for Members {
     }
 }
 
-/// Keys are strings, but maps may ask for integers or booleans.
-struct KeyDeserializer {
-    key: String,
+/// Keys are strings, but maps may ask for integers, floats, or booleans.
+struct KeyDeserializer<'de> {
+    key: Cow<'de, str>,
+}
+
+impl<'de> KeyDeserializer<'de> {
+    fn visit_key<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.key {
+            Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
+            Cow::Owned(s) => visitor.visit_string(s),
+        }
+    }
+}
+
+fn parse_f64_key(s: &str) -> Option<f64> {
+    match s {
+        "Infinity" | "+Infinity" | "inf" | "+inf" => Some(f64::INFINITY),
+        "-Infinity" | "-inf" => Some(f64::NEG_INFINITY),
+        "NaN" | "+NaN" | "-NaN" | "nan" | "+nan" | "-nan" => Some(f64::NAN),
+        _ => s.parse::<f64>().ok(),
+    }
+}
+
+fn parse_f32_key(s: &str) -> Option<f32> {
+    match s {
+        "Infinity" | "+Infinity" | "inf" | "+inf" => Some(f32::INFINITY),
+        "-Infinity" | "-inf" => Some(f32::NEG_INFINITY),
+        "NaN" | "+NaN" | "-NaN" | "nan" | "+nan" | "-nan" => Some(f32::NAN),
+        _ => s.parse::<f32>().ok(),
+    }
 }
 
 macro_rules! parsed_key {
@@ -222,17 +289,17 @@ macro_rules! parsed_key {
         $(fn $name<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
             match self.key.parse::<$ty>() {
                 Ok(n) => visitor.$visit(n),
-                Err(_) => visitor.visit_string(self.key),
+                Err(_) => self.visit_key(visitor),
             }
         })*
     };
 }
 
-impl<'de> Deserializer<'de> for KeyDeserializer {
+impl<'de> Deserializer<'de> for KeyDeserializer<'de> {
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        visitor.visit_string(self.key)
+        self.visit_key(visitor)
     }
 
     parsed_key! {
@@ -249,13 +316,27 @@ impl<'de> Deserializer<'de> for KeyDeserializer {
         deserialize_u128 visit_u128 u128;
     }
 
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match parse_f32_key(self.key.as_ref()) {
+            Some(x) => visitor.visit_f32(x),
+            None => self.visit_key(visitor),
+        }
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match parse_f64_key(self.key.as_ref()) {
+            Some(x) => visitor.visit_f64(x),
+            None => self.visit_key(visitor),
+        }
+    }
+
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         visitor.visit_some(self)
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        _name: &str,
         visitor: V,
     ) -> Result<V::Value, Error> {
         visitor.visit_newtype_struct(self)
@@ -263,8 +344,8 @@ impl<'de> Deserializer<'de> for KeyDeserializer {
 
     fn deserialize_enum<V: Visitor<'de>>(
         self,
-        _name: &'static str,
-        _variants: &'static [&'static str],
+        _name: &str,
+        _variants: &[&str],
         visitor: V,
     ) -> Result<V::Value, Error> {
         visitor.visit_enum(Variant {
@@ -275,27 +356,30 @@ impl<'de> Deserializer<'de> for KeyDeserializer {
 }
 
 /// An enum variant and its payload.
-struct Variant {
-    variant: String,
-    value: Option<Value>,
+struct Variant<'de> {
+    variant: Cow<'de, str>,
+    value: Option<RawValue<'de>>,
 }
 
-impl<'de> EnumAccess<'de> for Variant {
+impl<'de> EnumAccess<'de> for Variant<'de> {
     type Error = Error;
-    type Variant = Payload;
+    type Variant = Payload<'de>;
 
-    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Payload), Error> {
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Payload<'de>), Error> {
         let v = seed.deserialize(KeyDeserializer { key: self.variant })?;
         Ok((v, Payload { value: self.value }))
     }
 }
 
-struct Payload {
-    value: Option<Value>,
+struct Payload<'de> {
+    value: Option<RawValue<'de>>,
 }
 
-impl Payload {
-    fn take(self) -> Result<ValueDeserializer, Error> {
+impl<'de> Payload<'de> {
+    fn take(self) -> Result<ValueDeserializer<'de>, Error> {
         match self.value {
             Some(value) => Ok(ValueDeserializer { value }),
             None => Err(Error::data("enum variant needs a value".to_string())),
@@ -303,12 +387,12 @@ impl Payload {
     }
 }
 
-impl<'de> VariantAccess<'de> for Payload {
+impl<'de> VariantAccess<'de> for Payload<'de> {
     type Error = Error;
 
     fn unit_variant(self) -> Result<(), Error> {
         match self.value {
-            None | Some(Value::Null) => Ok(()),
+            None | Some(RawValue::Null) => Ok(()),
             Some(v) => Err(Error::data(
                 format!(
                 "enum variant takes no value, got {}",
@@ -328,7 +412,7 @@ impl<'de> VariantAccess<'de> for Payload {
 
     fn struct_variant<V: Visitor<'de>>(
         self,
-        fields: &'static [&'static str],
+        fields: &[&str],
         visitor: V,
     ) -> Result<V::Value, Error> {
         self.take()?.deserialize_struct("", fields, visitor)
@@ -453,5 +537,101 @@ impl From<Vec<Value>> for Value {
 impl From<Object> for Value {
     fn from(v: Object) -> Value {
         Value::Object(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde::{
+        Deserialize, Serialize,
+        ser::{SerializeMap, Serializer},
+    };
+
+    use super::*;
+    use crate::ser::to_string;
+
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct BorrowedEntry<'a> {
+        key: &'a str,
+        value: &'a str,
+    }
+
+    #[test]
+    fn zero_copy_borrowed_str() {
+        let input = "{ key: 'hello', value: \"world\" }";
+        let entry: BorrowedEntry = from_str(input).unwrap();
+        assert_eq!(entry.key, "hello");
+        assert_eq!(entry.value, "world");
+
+        let map: BTreeMap<&str, i32> = from_str("{ alpha: 1, 'beta': 2 }").unwrap();
+        assert_eq!(map.get("alpha"), Some(&1));
+        assert_eq!(map.get("beta"), Some(&2));
+    }
+
+    struct FloatMap(Vec<(f64, String)>);
+
+    impl Serialize for FloatMap {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let mut map = s.serialize_map(Some(self.0.len()))?;
+            for (k, v) in self.0.iter() {
+                map.serialize_entry(k, v)?;
+            }
+            map.end()
+        }
+    }
+
+    struct FloatMapVisitor;
+
+    impl<'de> Visitor<'de> for FloatMapVisitor {
+        type Value = FloatMap;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a map with f64 keys")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FloatMap, A::Error> {
+            let mut out = Vec::new();
+            while let Some((k, v)) = map.next_entry::<f64, String>()? {
+                out.push((k, v));
+            }
+            Ok(FloatMap(out))
+        }
+    }
+
+    impl<'de> Deserialize<'de> for FloatMap {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<FloatMap, D::Error> {
+            d.deserialize_map(FloatMapVisitor)
+        }
+    }
+
+    #[test]
+    fn float_keyed_map_round_trips() {
+        let orig = FloatMap(
+            vec![
+            (1.5, "one-half".to_string()),
+            (-2.25, "neg".to_string()),
+            (f64::INFINITY, "inf".to_string()),
+            (f64::NEG_INFINITY, "ninf".to_string()),
+        ],
+        );
+        let encoded = to_string(&orig).unwrap();
+        let decoded: FloatMap = from_str(encoded.as_str()).unwrap();
+        assert_eq!(decoded.0, orig.0);
+    }
+
+    #[test]
+    fn f32_key_deserializes() {
+        let x: f32 = f32::deserialize(KeyDeserializer {
+            key: Cow::Borrowed("2.5"),
+        })
+        .unwrap();
+        assert_eq!(x, 2.5f32);
+        let inf: f32 = f32::deserialize(KeyDeserializer {
+            key: Cow::Borrowed("-Infinity"),
+        })
+        .unwrap();
+        assert!(inf.is_infinite() && inf < 0.0);
     }
 }
