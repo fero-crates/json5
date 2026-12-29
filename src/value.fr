@@ -213,7 +213,8 @@ impl Object {
     }
 
     /// Sets the member `key` and returns its previous value. A new member goes
-    /// to the end; an existing one keeps its place.
+    /// to the end; an existing one keeps its place. This looks at every member,
+    /// so building an object of many thousands this way takes long.
     pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
         for (k, v) in self.members.iter_mut() {
             if *k == key {

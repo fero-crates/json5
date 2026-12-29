@@ -247,3 +247,27 @@ fn awkward_text_survives() {
     assert_eq!(text, "\"\\u0000\\u001f\\u007f\\u2028\u{FEFF}\\\\/'\\\"\"");
     assert_eq!(from_str::<String>(&text).unwrap(), s);
 }
+
+// Reading a Value takes time in proportion to the text, and a repeated key
+// has its last value at its first place.
+#[test]
+fn an_object_with_many_members() {
+    let n = 200_000;
+    let members: Vec<String> = (0..n).map(|i| format!("k{i}: {i}, ")).collect();
+    let text = format!("{{{}k0: 'last'}}", members.concat());
+    let v: Value = from_str(&text).unwrap();
+    let members = v.as_object().unwrap().members();
+    assert_eq!(members.len(), n);
+    assert_eq!(members[0].0, "k0");
+    assert_eq!(members[0].1.as_str(), Some("last"));
+    assert_eq!(members[n - 1].1.as_i64(), Some(n as i64 - 1));
+    assert!(v == parse(&text).unwrap());
+}
+
+#[test]
+fn zeros_and_floats_for_integers() {
+    assert_eq!(from_str::<i32>("-0").unwrap(), 0);
+    assert_eq!(from_str::<u8>("-0").unwrap(), 0);
+    assert!(from_str::<f64>("-0").unwrap().is_sign_negative());
+    assert!(from_str::<i32>("1.0").is_err());
+}

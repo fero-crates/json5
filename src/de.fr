@@ -1,6 +1,6 @@
 //! Deserialization via `serde::Deserializer`.
 
-use std::{borrow::Cow, fmt, vec::IntoIter};
+use std::{borrow::Cow, collections::HashMap, fmt, vec::IntoIter};
 
 use serde::de::{
     Deserialize, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
@@ -9,7 +9,7 @@ use serde::de::{
 
 use crate::{
     error::Error,
-    parser::{RawValue, parse_raw},
+    parser::{INDEX_FROM, RawValue, parse_raw},
     value::{Number, Object, Value},
 };
 
@@ -82,6 +82,21 @@ macro_rules! forward_to_any {
     };
 }
 
+// -0 is read as a float, as an integer has no such zero; an integer type takes
+// it as 0.
+macro_rules! forward_to_integer {
+    ($($name:ident)*) => {
+        $(fn $name<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+            match self.value {
+                RawValue::Number(Number::Float(x)) if x == 0.0 && x.is_sign_negative() => {
+                    visitor.visit_u64(0)
+                }
+                _ => self.deserialize_any(visitor),
+            }
+        })*
+    };
+}
+
 impl<'de> Deserializer<'de> for ValueDeserializer<'de> {
     type Error = Error;
 
@@ -112,10 +127,13 @@ impl<'de> Deserializer<'de> for ValueDeserializer<'de> {
         }
     }
 
+    forward_to_integer! {
+        deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64 deserialize_i128
+        deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64 deserialize_u128
+    }
+
     forward_to_any! {
-        deserialize_bool deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64
-        deserialize_i128 deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64
-        deserialize_u128 deserialize_f32 deserialize_f64 deserialize_char deserialize_str
+        deserialize_bool deserialize_f32 deserialize_f64 deserialize_char deserialize_str
         deserialize_string deserialize_bytes deserialize_byte_buf deserialize_unit
         deserialize_seq deserialize_map deserialize_identifier deserialize_ignored_any
     }
@@ -473,12 +491,32 @@ impl<'de> Visitor<'de> for ValueVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut out = Object::new();
+        let mut out: Vec<(String, Value)> = Vec::new();
+        // Where each key is, once a linear search would take long.
+        let mut index: HashMap<String, usize> = HashMap::new();
         while let Some(k) = map.next_key::<String>()? {
             let v = map.next_value::<Value>()?;
-            out.insert(k, v);
+            if out.len() == INDEX_FROM && index.is_empty() {
+                for (i, (k, _)) in out.iter().enumerate() {
+                    index.insert(k.clone(), i);
+                }
+            }
+            let old = if index.is_empty() {
+                out.iter().position(|(x, _)| *x == k)
+            } else {
+                index.get(&k).copied()
+            };
+            match old {
+                Some(i) => out[i].1 = v,
+                None => {
+                    if !index.is_empty() {
+                        index.insert(k.clone(), out.len());
+                    }
+                    out.push((k, v));
+                }
+            }
         }
-        Ok(Value::Object(out))
+        Ok(Value::Object(Object::from_members(out)))
     }
 }
 

@@ -10,7 +10,7 @@ use crate::{
 /// Arrays and objects may be nested this deep.
 const MAX_DEPTH: usize = 128;
 /// Objects with more members than this get an index to find repeated keys.
-const INDEX_FROM: usize = 16;
+pub(crate) const INDEX_FROM: usize = 16;
 
 /// Intermediate parsed value that borrows unescaped strings and unquoted keys
 /// directly from the input text for zero-copy deserialization.
