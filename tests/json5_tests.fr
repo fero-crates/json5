@@ -127,7 +127,7 @@ fn repeated_keys_keep_the_last_value() {
     // Large objects look keys up in another way.
     let mut text = "{".to_string();
     for i in 0..100 {
-        text += format!("k{}: {i},", i % 40).as_str();
+        let _ = std::fmt::write(&mut text, format_args!("k{}: {i},", i % 40));
     }
     text.push('}');
     let v = parse(&text).unwrap();
